@@ -98,17 +98,21 @@ function capture() {
   } catch (error) { return; }
   const jar = {};
   mergeCookies(jar, $response.headers);
-  const refreshToken = jar.new_api_refresh;
+  const browserRefreshToken = jar.new_api_refresh;
   const agents = headerValues($request.headers, "User-Agent");
-  if (!validBundle(result, refreshToken) || agents.length !== 1 || !validUserAgent(agents[0])) return;
+  if (!validBundle(result, browserRefreshToken) || agents.length !== 1 || !validUserAgent(agents[0])) return;
   const id = result.data.user.id, sessionId = result.data.session.sid;
-  secrets.push(refreshToken, result.data.access_token);
+  secrets.push(browserRefreshToken, result.data.access_token);
   const userAgent = agents[0].trim();
   const accounts = readAccounts();
   const index = accounts.findIndex(account => account.id === id);
-  if (index >= 0 && accounts[index].refreshToken === refreshToken && accounts[index].browserRefreshToken === refreshToken && accounts[index].userAgent === userAgent) return;
+  const previous = accounts[index];
+  // 宽限期内重复刷新可返回同一 Cookie；延迟响应不能覆盖 cron 已推进的凭据。
+  const refreshToken = previous?.sessionId === sessionId && previous.browserRefreshToken === browserRefreshToken
+    ? previous.refreshToken : browserRefreshToken;
+  if (index >= 0 && previous.refreshToken === refreshToken && previous.browserRefreshToken === browserRefreshToken && previous.userAgent === userAgent) return;
   const silent = index >= 0 && accounts[index].sessionId === sessionId && accounts[index].userAgent === userAgent;
-  const account = { id, refreshToken, browserRefreshToken: refreshToken, sessionId, userAgent };
+  const account = { id, refreshToken, browserRefreshToken, sessionId, userAgent };
   if (index >= 0) accounts[index] = account;
   else {
     if (accounts.length >= MAX_ACCOUNTS) throw new Error(`账号存储最多支持 ${MAX_ACCOUNTS} 个账号，请先移除停用账号`);
@@ -355,7 +359,7 @@ async function checkin(account, auth) {
   const result = parseResponse(await api(account, auth, "POST", CHECKIN_PATH), "签到");
   if (result?.success !== true) {
     const message = typeof result?.message === "string" ? `：${redact(result.message).slice(0, 180)}` : "";
-    if (/今日已签到|已经签到|already.*(?:signed|check)/i.test(message) && await checkedToday(account, auth)) {
+    if (result?.success === false && await checkedToday(account, auth)) {
       return { kind: "repeat", message: "今日已签到" };
     }
     throw new Error(`签到未成功${message}`);

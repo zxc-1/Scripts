@@ -202,7 +202,8 @@ for (const [name, response] of Object.entries({
   'timeout': { error: 'connection failed' }, 'redirect': { status: 302, headers: { Location: 'https://other.example/' }, body: '' },
 })) test(`check-in ${name} is not retried or treated as success`, async () => {
   const r = await run({ store: stored(), reply: ({ request: req }) => req.method === 'POST' && req.url.endsWith(CHECKIN) ? response : undefined });
-  assert.equal(r.requests.length, 3); assert.match(r.text, /成功 0，已签到 0，失败 1/); assert.doesNotMatch(r.text, /获得 \$/);
+  assert.equal(r.requests.length, response.status === 200 && response.body?.success === false ? 4 : 3);
+  assert.match(r.text, /成功 0，已签到 0，失败 1/); assert.doesNotMatch(r.text, /获得 \$/);
 });
 test('structured reward succeeds without message including zero quota', async () => {
   const r = await run({ store: stored(), reply: ({ request: req }) => req.method === 'POST' && req.url.endsWith(CHECKIN) ? { status: 200, body: { success: true, data: { ...OK.data, quota_awarded: 0 } } } : undefined });
@@ -377,4 +378,25 @@ test('logout synchronizes only the captured browser cookie so server revocation 
   const headers = { Cookie: `new_api_refresh=${token(123)}`, 'User-Agent': UA };
   const r = await run({ store: stored([{ ...ACCOUNT, refreshToken: token(123, 'rotated') }]), request: request(headers, `${BASE}/api/user/auth/logout`), response: null });
   assert.deepEqual(r.doneResults, [{ headers: { ...headers, Cookie: `new_api_refresh=${token(123, 'rotated')}` } }]);
+});
+
+test('delayed duplicate browser refresh cannot roll cron credentials back to the previous generation', async () => {
+  for (const incoming of ['previous', 'current']) {
+    const captured = await run({ request: request(), response: refreshReply(123, 'current') });
+    const cron = await run({ store: captured.values, reply: ({ request: req }) => req.url.endsWith(REFRESH) ? refreshReply(123, 'cron-next') : undefined });
+    const delayed = await run({ store: cron.values, request: request({ Cookie: `new_api_refresh=${token(123, incoming)}` }), response: refreshReply(123, 'current') });
+    const saved = JSON.parse(delayed.values[KEY]).accounts[0];
+    assert.equal(saved.refreshToken, token(123, 'cron-next'));
+    assert.equal(saved.browserRefreshToken, token(123, 'current'));
+    const next = await run({ store: delayed.values });
+    assert.equal(next.requests[0].headers.Cookie, `new_api_refresh=${token(123, 'cron-next')}`);
+    const browser = await run({ store: delayed.values, request: request({ Cookie: `new_api_refresh=${token(123, 'current')}` }), response: null });
+    assert.equal(browser.doneResults[0].headers.Cookie, `new_api_refresh=${token(123, 'cron-next')}`);
+  }
+});
+test('generic business error from concurrent unique-key check-in is verified against server status', async () => {
+  let reads = 0;
+  const r = await run({ store: stored(), reply: ({ request: req }) => req.url.endsWith(CHECKIN) ? { status: 200, body: req.method === 'POST' ? { success: false, message: 'Check-in failed, please try again later' } : checkinStatus(++reads > 1) } : undefined });
+  assert.match(r.text, /成功 0，已签到 1，失败 0/);
+  assert.equal(r.requests.filter(q => q.method === 'POST' && q.url.endsWith(CHECKIN)).length, 1);
 });
